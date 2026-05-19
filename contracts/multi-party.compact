@@ -1,0 +1,218 @@
+//============================================================================
+// Multi-Party Private State (Bounty #303)
+// Compact Contract - N-party commitment & reveal protocol
+//
+// Each participant holds a private state (a uint64).
+// They first commit to their state by posting a hash (blake2b).
+// After all commitments are posted, participants can optionally reveal.
+// The contract aggregates revealed states and makes the result public.
+//============================================================================
+
+@std         // import standard library (ledger, hash, etc.)
+
+//--------------------------------------------------------------------------
+// Data structures
+//--------------------------------------------------------------------------
+
+// A secret private datum: a 64-bit unsigned integer.
+// In a real application this could be a vote, a bid, a position, etc.
+type PrivateState = UInt64
+
+// A commitment package posted on-ledger.
+// The participant binds to their PrivateState without revealing it.
+type Commitment = struct {
+    participant : Digest               // unique on-chain identity
+    hash        : Digest               // blake2b( nonce || privateState )
+    nonceHash   : Digest               // blake2b( nonce ) — for later verification
+}
+
+// A reveal message: the actual private value plus the nonce, so
+// anyone can verify it matches the previously posted hash.
+type Reveal = struct {
+    participant : Digest
+    value       : PrivateState
+    nonce       : UInt64
+}
+
+// The overall on-chain state of the contract.
+type State = struct {
+    deployments    : Map<Digest, bool>   // which participants have been deployed
+    commitments    : Map<Digest, Commitment>   // participant -> commitment
+    reveals        : Map<Digest, Reveal>       // participant -> reveal
+    revealCount    : UInt64               // how many reveals so far
+    totalDeployed  : UInt64               // how many participants deployed
+    resolved       : bool                 // true once the result is computed
+    result         : UInt64               // aggregated result (e.g. sum)
+}
+
+//--------------------------------------------------------------------------
+// Contract definition
+//--------------------------------------------------------------------------
+
+contract MultiPartyPrivateState(initialSalt: UInt64, minParticipants: UInt64) {
+
+    // The initial deployment creates an empty state.
+    // Any participant can call `findDeployedContract` later to join.
+    const ledger = std::ledger::initialize<State>(
+        State {
+            deployments:    Map::empty(),
+            commitments:    Map::empty(),
+            reveals:        Map::empty(),
+            revealCount:    0,
+            totalDeployed:  1,         // the deployer is participant #1
+            resolved:       false,
+            result:         UInt64::MAX  // sentinel: not yet computed
+        }
+    )
+
+    // The deployer registers themselves immediately.
+    ledger.deployments.insert(caller, true)
+
+    //--------------------------------------------------------------------------
+    // join() — called by new participants via findDeployedContract
+    //
+    // Each new participant posts their identity and a deposit (optional).
+    // They are added to the deployments map. The totalDeployed counter
+    // increments.
+    //
+    // Guard: only callable when the contract is NOT yet resolved.
+    // Guard: the caller must NOT already be registered.
+    //--------------------------------------------------------------------------
+    public join() : Unit {
+        // ---- Guards ----
+        require(!ledger.state.resolved,           "Contract already resolved")
+        require(!ledger.state.deployments.contains(caller), "Already joined")
+
+        // ---- Effect ----
+        ledger.state.deployments.insert(caller, true)
+        ledger.state.totalDeployed = ledger.state.totalDeployed + 1
+    }
+
+    //--------------------------------------------------------------------------
+    // commit(commitment: Commitment) — post a commitment
+    //
+    // The caller posts a Commitment struct containing:
+    //   - hash = blake2b( nonce || value )
+    //   - nonceHash = blake2b( nonce )
+    //
+    // This binding is stored in the commitments map, keyed by the
+    // participant's identity (Digest).
+    //
+    // Guard: the caller must be a registered participant.
+    // Guard: the caller must NOT have already committed.
+    // Guard: contract must not be resolved.
+    // Guard: hash must equal blake2b( nonce || value ) — verified off-chain
+    //        before calling (on-chain we trust the posted hash).
+    //--------------------------------------------------------------------------
+    public commit(commitment: Commitment) : Unit {
+        // ---- Guards ----
+        require(ledger.state.deployments.contains(caller),   "Not a participant")
+        require(!ledger.state.commitments.contains(caller),  "Already committed")
+        require(!ledger.state.resolved,                       "Contract resolved")
+
+        // Verify the caller matches the commitment's participant field
+        require(commitment.participant == caller, "Wrong participant identity")
+
+        // ---- Effect ----
+        ledger.state.commitments.insert(caller, commitment)
+    }
+
+    //--------------------------------------------------------------------------
+    // reveal(reveal: Reveal) — open a commitment
+    //
+    // The participant posts their secret value and the nonce. The contract
+    // verifies that blake2b( nonce || value ) matches the stored hash,
+    // and that blake2b( nonce ) matches the stored nonceHash.
+    //
+    // On success the reveal is stored. Once all participants have revealed,
+    // the contract automatically computes the result (sum of all revealed
+    // values) and sets resolved = true.
+    //
+    // Guard: the caller must have committed.
+    // Guard: the caller must NOT have already revealed.
+    // Guard: contract must not be resolved.
+    //--------------------------------------------------------------------------
+    public reveal(reveal: Reveal) : Unit {
+        // ---- Guards ----
+        require(!ledger.state.resolved,                       "Contract resolved")
+        require(ledger.state.commitments.contains(caller),    "No commitment found")
+        require(!ledger.state.reveals.contains(caller),       "Already revealed")
+        require(reveal.participant == caller,                 "Wrong participant identity")
+
+        val storedCommitment = ledger.state.commitments.get(caller).unwrap()
+
+        // Verify the hash matches: blake2b( nonce || value )
+        val expectedHash = std::hash::blake2b(
+            std::serialize::serialize(reveal.nonce) ++ 
+            std::serialize::serialize(reveal.value)
+        )
+        require(expectedHash == storedCommitment.hash, "Hash does not match commitment")
+
+        // Verify the nonce hash matches
+        val expectedNonceHash = std::hash::blake2b(
+            std::serialize::serialize(reveal.nonce)
+        )
+        require(expectedNonceHash == storedCommitment.nonceHash, "Nonce hash mismatch")
+
+        // ---- Effect ----
+        ledger.state.reveals.insert(caller, reveal)
+        ledger.state.revealCount = ledger.state.revealCount + 1
+
+        // Auto-resolve when all participants have revealed
+        if ledger.state.revealCount == ledger.state.totalDeployed {
+            resolve()
+        }
+    }
+
+    //--------------------------------------------------------------------------
+    // resolve() — compute final result
+    //
+    // Aggregates all revealed values. The default aggregation is a sum,
+    // but this function can be adapted for any associative operation
+    // (product, xor, max, min, etc.).
+    //
+    // Guard: all participants must have revealed.
+    // Guard: contract must not yet be resolved.
+    //--------------------------------------------------------------------------
+    private resolve() : Unit {
+        require(!ledger.state.resolved, "Already resolved")
+
+        var sum: UInt64 = 0
+
+        // Iterate over all deployed participants and sum their revealed values
+        for (participant, _) in ledger.state.deployments.entries() {
+            if ledger.state.reveals.contains(participant) {
+                val r = ledger.state.reveals.get(participant).unwrap()
+                sum = sum + r.value
+            }
+        }
+
+        ledger.state.result = sum
+        ledger.state.resolved = true
+    }
+
+    //--------------------------------------------------------------------------
+    // getResult() — read-only query for the final result
+    //--------------------------------------------------------------------------
+    public query getResult() : Option<UInt64> {
+        if ledger.state.resolved {
+            Option::Some(ledger.state.result)
+        } else {
+            Option::None
+        }
+    }
+
+    //--------------------------------------------------------------------------
+    // getParticipantCount() — read-only query
+    //--------------------------------------------------------------------------
+    public query getParticipantCount() : UInt64 {
+        ledger.state.totalDeployed
+    }
+
+    //--------------------------------------------------------------------------
+    // isResolved() — read-only query
+    //--------------------------------------------------------------------------
+    public query isResolved() : Bool {
+        ledger.state.resolved
+    }
+}
